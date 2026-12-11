@@ -19,7 +19,7 @@ import json
 import os
 import re
 
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp import Context, FastMCP, Image
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
@@ -106,6 +106,41 @@ def verify_record(record_number: str, code: str | None = None, platform: str | N
     '다른_점'에 나옵니다. 끝 4자리만 비교하고 저장하지 않습니다.
     이 도구는 사기 여부, 물건의 진위, AI 생성 여부를 판정하지 않습니다."""
     return store.verify(record_number, code, platform, seller_name, product, _base(ctx), payout_account)
+
+
+PHOTO_SIDE = 768   # AI에게 보여 줄 때의 긴 변(토큰을 아끼려고 축소본을 한 번 더 줄인다)
+
+
+def _photo_for_model(b: bytes) -> bytes:
+    from PIL import Image as PILImage
+    import io
+    im = PILImage.open(io.BytesIO(b)).convert("RGB")
+    im.thumbnail((PHOTO_SIDE, PHOTO_SIDE))
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+@mcp.tool()
+def view_photos(record_number: str) -> list:
+    """[구매자용] 촬영 기록의 사진 두 장을 직접 봅니다. verify_record 결과가 '유효', '기간 만료', '판매자가 취소함'일 때
+    이어서 부르세요. 첫 장은 판매자가 처음 찍은 사진, 둘째 장은 서버가 무작위로 요청한 추가 촬영입니다.
+    사진을 보고 다음을 판단해 사용자에게 근거와 함께 짧게 알리세요.
+    1) 둘째 사진이 '서버가_요청한_추가촬영' 내용대로 찍혔는가
+    2) 두 사진이 같은 물건인가
+    3) 사진 속 물건이 기록의 상품명과(사용자가 말했다면 지금 거래의 상품과도) 맞는가
+    4) 모니터·휴대폰 화면을 다시 찍은 흔적(화면 테두리, 줄무늬, 픽셀 격자, 빛 반사)이 보이는가
+    눈으로 본 판단이므로 '보입니다/보이지 않습니다'로 말하고 단정하지 마세요. 판단이 애매하면 애매하다고 하세요."""
+    try:
+        r = store.load(record_number)
+        imgs = [_photo_for_model(store.load_shot(r["number"], i)) for i in (0, 1)]
+    except Exception:
+        return ["이 기록에는 볼 수 있는 사진이 없습니다. 기록번호를 확인하거나, 촬영이 끝난 기록인지 확인해 주세요."]
+    head = {"기록번호": r["number"], "기록상태": store.status(r), "상품": r["product"],
+            "서버가_요청한_추가촬영": r.get("extra_prompt") or "없음",
+            "사진1": "판매자가 처음 찍은 사진", "사진2": "추가 촬영 요청에 맞춰 찍은 사진"}
+    return [json.dumps(head, ensure_ascii=False), Image(data=imgs[0], format="jpeg"),
+            Image(data=imgs[1], format="jpeg")]
 
 
 @mcp.tool()

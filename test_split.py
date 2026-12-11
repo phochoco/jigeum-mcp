@@ -55,6 +55,15 @@ async def tool(name, args):
             return json.loads(res.content[0].text)
 
 
+async def tool_raw(name, args):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    async with streamablehttp_client("http://127.0.0.1:8100/mcp", headers={"x-api-key": "k"}) as (r, w, _):
+        async with ClientSession(r, w) as s:
+            await s.initialize()
+            return await s.call_tool(name, args)
+
+
 def wait(url):
     for _ in range(60):
         try:
@@ -157,6 +166,16 @@ def main():
         check("사진은 기록 서버에서 꺼내 보여 줌", im0.status_code == 200 and hashlib.sha256(im0.content).hexdigest() == sha0)
         check("축소본 긴 변 1200px", max(Image.open(io.BytesIO(im0.content)).size) == 1200)
         check("없는 사진 404", httpx.get(f"{F}/j/r/{num}/img/5", timeout=10).status_code == 404)
+        vp = asyncio.run(tool_raw("view_photos", {"record_number": num}))
+        kinds = [c.type for c in vp.content]
+        check("view_photos: 글 1개 + 사진 2장", kinds == ["text", "image", "image"], kinds)
+        if kinds == ["text", "image", "image"]:
+            head = json.loads(vp.content[0].text)
+            check("view_photos: 추가 촬영 요청 내용 포함", head.get("서버가_요청한_추가촬영") not in (None, "없음"), head)
+            pim = Image.open(io.BytesIO(base64.b64decode(vp.content[1].data)))
+            check("view_photos: 사진은 JPEG, 긴 변 768px", pim.format == "JPEG" and max(pim.size) == 768, (pim.format, pim.size))
+        vx = asyncio.run(tool_raw("view_photos", {"record_number": "ZZZZ-ZZZZ"}))
+        check("view_photos: 없는 기록은 안내 글만", [c.type for c in vx.content] == ["text"])
 
         print("4. 코드와 취소")
         code = httpx.post(f"{F}/j/a/{admin}/code", timeout=10).json()["code"]
