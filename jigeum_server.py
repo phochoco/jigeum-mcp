@@ -108,7 +108,7 @@ def verify_record(record_number: str, code: str | None = None, platform: str | N
     return store.verify(record_number, code, platform, seller_name, product, _base(ctx), payout_account)
 
 
-PHOTO_SIDE = 768   # AI에게 보여 줄 때의 긴 변(토큰을 아끼려고 축소본을 한 번 더 줄인다)
+PHOTO_SIDE = int(os.environ.get("JIGEUM_PHOTO_SIDE", "256"))   # AI에게 보여 줄 때 한 장의 긴 변
 
 
 def _photo_for_model(b: bytes) -> bytes:
@@ -117,7 +117,23 @@ def _photo_for_model(b: bytes) -> bytes:
     im = PILImage.open(io.BytesIO(b)).convert("RGB")
     im.thumbnail((PHOTO_SIDE, PHOTO_SIDE))
     out = io.BytesIO()
-    im.save(out, "JPEG", quality=85)
+    im.save(out, "JPEG", quality=70)
+    return out.getvalue()
+
+
+def _pair_for_model(a: bytes, b: bytes) -> bytes:
+    """두 장을 왼쪽(사진1)·오른쪽(사진2)으로 붙여 작은 한 장으로 만든다. 플랫폼이 큰 이미지를 잘라 넘기는 문제를 피하려는 것"""
+    from PIL import Image as PILImage
+    import io
+    ims = [PILImage.open(io.BytesIO(x)).convert("RGB") for x in (a, b)]
+    for im in ims:
+        im.thumbnail((PHOTO_SIDE, PHOTO_SIDE))
+    w, h = sum(i.width for i in ims) + 8, max(i.height for i in ims)
+    canvas = PILImage.new("RGB", (w, h), (255, 255, 255))
+    canvas.paste(ims[0], (0, 0))
+    canvas.paste(ims[1], (ims[0].width + 8, 0))
+    out = io.BytesIO()
+    canvas.save(out, "JPEG", quality=70)
     return out.getvalue()
 
 
@@ -133,14 +149,13 @@ def view_photos(record_number: str) -> list:
     눈으로 본 판단이므로 '보입니다/보이지 않습니다'로 말하고 단정하지 마세요. 판단이 애매하면 애매하다고 하세요."""
     try:
         r = store.load(record_number)
-        imgs = [_photo_for_model(store.load_shot(r["number"], i)) for i in (0, 1)]
+        pair = _pair_for_model(store.load_shot(r["number"], 0), store.load_shot(r["number"], 1))
     except Exception:
         return ["이 기록에는 볼 수 있는 사진이 없습니다. 기록번호를 확인하거나, 촬영이 끝난 기록인지 확인해 주세요."]
     head = {"기록번호": r["number"], "기록상태": store.status(r), "상품": r["product"],
             "서버가_요청한_추가촬영": r.get("extra_prompt") or "없음",
-            "사진1": "판매자가 처음 찍은 사진", "사진2": "추가 촬영 요청에 맞춰 찍은 사진"}
-    return [json.dumps(head, ensure_ascii=False), Image(data=imgs[0], format="jpeg"),
-            Image(data=imgs[1], format="jpeg")]
+            "사진": "한 장에 두 사진을 나란히 붙였습니다. 왼쪽이 판매자가 처음 찍은 사진, 오른쪽이 추가 촬영 요청에 맞춰 찍은 사진입니다."}
+    return [json.dumps(head, ensure_ascii=False), Image(data=pair, format="jpeg")]
 
 
 @mcp.tool()

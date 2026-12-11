@@ -168,12 +168,12 @@ def main():
         check("없는 사진 404", httpx.get(f"{F}/j/r/{num}/img/5", timeout=10).status_code == 404)
         vp = asyncio.run(tool_raw("view_photos", {"record_number": num}))
         kinds = [c.type for c in vp.content]
-        check("view_photos: 글 1개 + 사진 2장", kinds == ["text", "image", "image"], kinds)
-        if kinds == ["text", "image", "image"]:
+        check("view_photos: 글 1개 + 사진 1장(두 장을 나란히)", kinds == ["text", "image"], kinds)
+        if kinds == ["text", "image"]:
             head = json.loads(vp.content[0].text)
             check("view_photos: 추가 촬영 요청 내용 포함", head.get("서버가_요청한_추가촬영") not in (None, "없음"), head)
             pim = Image.open(io.BytesIO(base64.b64decode(vp.content[1].data)))
-            check("view_photos: 사진은 JPEG, 긴 변 768px", pim.format == "JPEG" and max(pim.size) == 768, (pim.format, pim.size))
+            check("view_photos: JPEG, 가로 520px 이하, 40KB 이하", pim.format == "JPEG" and pim.size[0] <= 520 and len(base64.b64decode(vp.content[1].data)) < 40000, (pim.size, len(base64.b64decode(vp.content[1].data))))
         vx = asyncio.run(tool_raw("view_photos", {"record_number": "ZZZZ-ZZZZ"}))
         check("view_photos: 없는 기록은 안내 글만", [c.type for c in vx.content] == ["text"])
 
