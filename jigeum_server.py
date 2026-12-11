@@ -21,7 +21,7 @@ import re
 
 from mcp.server.fastmcp import Context, FastMCP
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 import jigeum_store as store
 
@@ -29,8 +29,9 @@ mcp = FastMCP("jigeum-capture-record", host=os.environ.get("HOST", "0.0.0.0"),
               port=int(os.environ.get("JIGEUM_PORT", "8000")),
               streamable_http_path=os.environ.get("MCP_PATH", "/mcp"))
 # 서버 구성
-#  ledger: 기록 서버(카카오 빌더 안). 도구와 기록을 가진다. 사진 파일은 갖지 않는다
-#  front : 촬영 화면(mcp.filmdrim.com). 휴대폰에서 여는 페이지와 사진 축소본을 가진다. 기록은 기록 서버에 묻는다
+#  ledger: 기록 서버(카카오 빌더 안). 도구, 기록, 사진 검사, 축소본, 지문, 접수 시각을 모두 가진다
+#  front : 촬영 화면(mcp.filmdrim.com). 휴대폰에서 여는 페이지만. 사진 원본을 기록 서버로 넘기고 아무것도 저장하지 않는다
+#          (심사용 예시 3건의 사본만 두고 기록 서버가 비면 되살린다)
 #  single: 한 서버에서 다 한다(시험용)
 MODE = os.environ.get("JIGEUM_MODE", "single")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://mcp.filmdrim.com" if MODE == "ledger" else "").rstrip("/")
@@ -122,13 +123,58 @@ def revoke_record(admin_key: str) -> dict:
             "안내": "이제 이 번호를 조회하면 '판매자가 취소함'으로 나옵니다."}
 
 
-def _front_local(op: str, admin: str = "", number: str = "", fp: str = "", nbytes: int = 0,
-                 age: float | None = None, record_json: str = "") -> dict:
+UPLOAD_PART = 2_000_000           # 촬영 화면이 사진 원본을 나눠 보내는 크기(바이트)
+UPLOAD_MAX_PARTS = 16             # 2MB x 16 = 32MB까지(사진 상한 30MB)
+_UP_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _up_dir(upload: str) -> str:
+    if not _UP_ID.match(upload or ""):
+        raise ValueError("올리기 번호가 맞지 않습니다.")
+    return store._dir("uploads", upload)
+
+
+def _up_clean() -> None:
+    """10분 넘게 끝나지 않은 올리기 조각을 지운다"""
+    import shutil
+    import time
+    base = store._dir("uploads")
+    for d in os.listdir(base):
+        p = os.path.join(base, d)
+        if time.time() - os.path.getmtime(p) > 600:
+            shutil.rmtree(p, ignore_errors=True)
+
+
+def _front_local(op: str, admin: str = "", number: str = "", upload: str = "", part: int = 0, parts: int = 0,
+                 file_ms: int = 0, idx: int = 0, data_b64: str = "", record_json: str = "") -> dict:
+    import base64
+    import shutil
     try:
         if op == "state":
             return {"ok": True, "r": store.view(store.find_admin(admin))}
-        if op == "shot":
-            return {"ok": True, "r": store.view(store.register_shot(admin, fp or None, nbytes, age))}
+        if op == "part":   # 사진 원본 조각. 기록 서버의 임시 폴더에만 둔다
+            if not (0 <= int(part) < int(parts) <= UPLOAD_MAX_PARTS):
+                raise ValueError("사진 조각 번호가 맞지 않습니다.")
+            store.find_admin(admin)
+            raw = base64.b64decode(data_b64, validate=True)
+            if len(raw) > UPLOAD_PART:
+                raise ValueError("사진 조각이 너무 큽니다.")
+            with open(os.path.join(_up_dir(upload), f"{int(part):02d}"), "wb") as f:
+                f.write(raw)
+            return {"ok": True}
+        if op == "shot":   # 조각을 모아 원본을 만들고, 이 서버에서 살피고 접수한다. 원본은 바로 지운다
+            d = _up_dir(upload)
+            try:
+                names = [f"{i:02d}" for i in range(int(parts))]
+                if not names or any(not os.path.exists(os.path.join(d, n)) for n in names):
+                    raise ValueError("사진이 끝까지 오지 않았습니다. 다시 찍어 주세요.")
+                data = b"".join(open(os.path.join(d, n), "rb").read() for n in names)
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+                _up_clean()
+            return {"ok": True, "r": store.view(store.add_shot(admin, data, int(file_ms or 0)))}
+        if op == "img":    # 공개 기록 페이지에 보여 줄 축소본
+            return {"ok": True, "b64": base64.b64encode(store.load_shot(number, int(idx))).decode()}
         if op == "code":
             _, code = store.issue_code(admin)
             return {"ok": True, "code": code, "seconds": store.CODE_SEC}
@@ -136,47 +182,88 @@ def _front_local(op: str, admin: str = "", number: str = "", fp: str = "", nbyte
             return {"ok": True, "r": store.view(store.revoke(admin))}
         if op == "public":
             return {"ok": True, "r": store.view(store.load(number))}
-        if op == "restore":
-            return {"ok": True, "restored": store.restore(json.loads(record_json))}
+        if op == "restore":   # 심사용 예시 기록 3건만. 기록 서버가 새로 떠서 비었을 때 되살린다
+            photos = [base64.b64decode(x) if x else b"" for x in (json.loads(data_b64) if data_b64 else [])]
+            return {"ok": True, "restored": store.restore(json.loads(record_json), photos)}
         return {"ok": False, "kind": "value", "error": "모르는 요청입니다."}
     except LookupError as e:
         return {"ok": False, "kind": "lookup", "error": str(e)}
     except ValueError as e:
         return {"ok": False, "kind": "value", "error": str(e)}
+    except Exception:
+        return {"ok": False, "kind": "value", "error": "사진을 읽지 못했습니다. 다시 찍어 주세요."}
 
 
 if MODE != "front":
     @mcp.tool()
-    def front_op(op: str, admin: str = "", number: str = "", fp: str = "", nbytes: int = 0,
-                 age: float | None = None, record_json: str = "") -> dict:
-        """[내부용. 에이전트는 쓰지 않습니다] 판매자가 휴대폰으로 여는 촬영 화면(웹 페이지)이 기록 서버와 주고받는 통로입니다.
-        op: state(관리키로 기록 보기), shot(사진 한 장 접수 기록. 사진 지문과 크기만 받음), code(일회용 확인 코드 발급),
-        revoke(기록 취소), public(기록번호로 공개 정보 보기), restore(심사용 예시 기록 되살리기).
-        사진 파일은 이 도구로 오지 않습니다. 접수 시각은 이 서버의 시계로 찍습니다."""
-        return _front_local(op, admin, number, fp, nbytes, age, record_json)
+    def front_op(op: str, admin: str = "", number: str = "", upload: str = "", part: int = 0, parts: int = 0,
+                 file_ms: int = 0, idx: int = 0, data_b64: str = "", record_json: str = "") -> dict:
+        """[내부용. 에이전트는 쓰지 않습니다] 판매자가 휴대폰으로 여는 촬영 화면(웹 페이지)이 이 기록 서버와 주고받는 통로입니다.
+        촬영 화면은 아무것도 저장하지 않고, 사진 원본을 이 서버로 넘깁니다. 사진 검사, 축소본, 지문, 접수 시각은 모두 이 서버가 만듭니다.
+        op: state(관리키로 기록 보기), part(사진 원본 조각, 2MB씩), shot(조각을 모아 사진 한 장 접수),
+        img(공개 페이지용 축소본), code(일회용 확인 코드 발급), revoke(기록 취소), public(기록번호로 공개 정보 보기),
+        restore(심사용 예시 기록 되살리기)."""
+        return _front_local(op, admin, number, upload, part, parts, file_ms, idx, data_b64, record_json)
 
 
-async def _front_remote(op: str, **kw) -> dict:
+async def _front_remote(calls: list) -> list:
+    """기록 서버에 한 연결로 여러 요청을 보낸다"""
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
     with open(LEDGER_KEY_FILE, encoding="utf-8") as f:
         key = f.read().strip()
+    out = []
     async with streamablehttp_client(LEDGER_URL, headers={"x-api-key": key}) as (rd, wr, _):
         async with ClientSession(rd, wr) as s:
             await s.initialize()
-            res = await s.call_tool("front_op", {"op": op, **{k: v for k, v in kw.items() if v not in (None, "")}})
-    if res.isError:
-        raise RuntimeError("기록 서버가 요청을 처리하지 못했습니다.")
-    return json.loads(res.content[0].text)
+            for op, kw in calls:
+                res = await s.call_tool("front_op", {"op": op, **{k: v for k, v in kw.items() if v not in (None, "")}})
+                if res.isError:
+                    raise RuntimeError("기록 서버가 요청을 처리하지 못했습니다.")
+                o = json.loads(res.content[0].text)
+                out.append(o)
+                if not o.get("ok"):
+                    break
+    return out
+
+
+def _raise(out: dict) -> dict:
+    if not out.get("ok"):
+        raise (LookupError if out.get("kind") == "lookup" else ValueError)(out.get("error") or "처리하지 못했습니다.")
+    return out
 
 
 async def backend(op: str, **kw) -> dict:
     """페이지가 기록을 읽고 쓰는 통로. front면 기록 서버에 묻고, 아니면 이 서버의 저장소를 쓴다.
     없는 기록은 LookupError, 거절은 ValueError로 올린다."""
-    out = await _front_remote(op, **kw) if MODE == "front" else _front_local(op, **kw)
-    if not out.get("ok"):
-        raise (LookupError if out.get("kind") == "lookup" else ValueError)(out.get("error") or "처리하지 못했습니다.")
-    return out
+    out = (await _front_remote([(op, kw)]))[0] if MODE == "front" else _front_local(op, **kw)
+    return _raise(out)
+
+
+async def send_photo(admin: str, data: bytes, file_ms: int) -> dict:
+    """사진 원본을 2MB씩 나눠 기록 서버로 넘기고 접수를 요청한다. 이 서버에는 남기지 않는다"""
+    import base64
+    import secrets
+    if not data:
+        raise ValueError("사진이 비어 있습니다.")
+    if len(data) > store.MAX_BYTES:
+        raise ValueError("사진이 너무 큽니다(30MB까지).")
+    upload = secrets.token_hex(16)
+    chunks = [data[i:i + UPLOAD_PART] for i in range(0, len(data), UPLOAD_PART)]
+    calls = [("part", {"admin": admin, "upload": upload, "part": i, "parts": len(chunks),
+                       "data_b64": base64.b64encode(c).decode()}) for i, c in enumerate(chunks)]
+    calls.append(("shot", {"admin": admin, "upload": upload, "parts": len(chunks), "file_ms": file_ms}))
+    if MODE == "front":
+        outs = await _front_remote(calls)
+    else:
+        outs = []
+        for op, kw in calls:
+            outs.append(_front_local(op, **kw))
+            if not outs[-1].get("ok"):
+                break
+    for o in outs:
+        _raise(o)
+    return outs[-1]
 
 
 def _st(r) -> str:
@@ -320,20 +407,13 @@ def _info(r):
             + "</div><p class='small'>판매자가 입력한 정보입니다. 촬영 전에 고정됐고 바꿀 수 없습니다.</p>")
 
 
-_SHA = {}
-
-
-def _sha(number, idx):
-    """저장된 사진 파일의 SHA-256 앞뒤 4자리씩. 파일이 바뀌면 값도 바뀐다."""
-    k = (number, idx)
-    if k not in _SHA:
-        try:
-            with open(store.shot_path(number, idx), "rb") as f:
-                d = hashlib.sha256(f.read()).hexdigest()
-            _SHA[k] = d[:8] + "…" + d[-4:]
-        except OSError:
-            return "-"
-    return _SHA[k]
+def _sha(r, idx):
+    """기록 서버가 저장한 축소본의 SHA-256 앞 8자리와 뒤 4자리"""
+    try:
+        d = r["shots"][idx].get("sha") or ""
+    except (IndexError, KeyError, TypeError):
+        d = ""
+    return d[:8] + "…" + d[-4:] if d else "-"
 
 
 CAPTURE_JS = """<script>
@@ -452,10 +532,7 @@ async def admin_shot(request: Request):
             file_ms = int(request.headers.get("x-file-time") or 0)
         except ValueError:
             file_ms = 0
-        x = store.inspect_photo(data, file_ms)                      # 사진 파일 살피기는 이 서버에서
-        r1 = (await backend("shot", admin=request.path_params["admin"], fp=x["fp"] or "",
-                            nbytes=x["nbytes"], age=x["age"]))["r"]   # 접수 기록과 시각은 기록 서버에서
-        store.save_shot_file(r1["number"], len(r1["shots"]) - 1, x["small"])
+        await send_photo(request.path_params["admin"], data, file_ms)   # 살피기·축소·지문·접수 시각은 기록 서버에서
     except LookupError:
         return JSONResponse({"ok": False, "error": "없거나 만료된 주소입니다."}, status_code=404)
     except ValueError as e:
@@ -514,12 +591,12 @@ async def record_page(request: Request):
         s0, s1 = r["shots"][0], r["shots"][1]
         body += ("<h2>촬영 사진</h2><div class='pair'>"
                  f"<div class='frame'><img src='/j/r/{n}/img/0' alt='기본 촬영 사진'><div class='bar'><span><b>1/2 기본 촬영</b></span>"
-                 f"<span>접수 {E(store._iso(s0['received']))} KST</span><span>SHA-256 {_sha(n, 0)}</span></div></div>"
+                 f"<span>접수 {E(store._iso(s0['received']))} KST</span><span>SHA-256 {_sha(r, 0)}</span></div></div>"
                  f"<div class='hop'><b>{int(s1['received'] - s0['received'])}초 뒤 두 번째 사진 접수</b>"
                  f"서버가 첫 사진을 받은 뒤 무작위로 고른 요청<q>{E(r['extra_prompt'])}</q></div>"
                  f"<div class='frame'><img src='/j/r/{n}/img/1' alt='추가 촬영 사진'><div class='bar'><span><b>2/2 추가 촬영</b></span>"
-                 f"<span>접수 {E(store._iso(s1['received']))} KST</span><span>SHA-256 {_sha(n, 1)}</span></div></div></div>"
-                 "<p class='small'>요청대로 찍혔는지는 서버가 판정하지 않습니다. 사진을 직접 보고 판단하세요. SHA-256은 서버에 저장된 축소본 파일의 값입니다.</p>")
+                 f"<span>접수 {E(store._iso(s1['received']))} KST</span><span>SHA-256 {_sha(r, 1)}</span></div></div></div>"
+                 "<p class='small'>요청대로 찍혔는지는 서버가 판정하지 않습니다. 사진을 직접 보고 판단하세요. SHA-256은 기록 서버에 저장된 축소본 파일의 값입니다.</p>")
         if r["similar"]:
             body += (f"<div class='note bad'><b>비슷한 사진 있음</b><br>이 서비스에 먼저 등록된 다른 기록 "
                      f"{len(r['similar'])}건의 사진과 비슷합니다: {E(', '.join(h['기록번호'] for h in r['similar']))}</div>")
@@ -546,17 +623,12 @@ async def record_state(request: Request):
 
 @mcp.custom_route("/j/r/{number}/img/{idx}", methods=["GET"])
 async def record_img(request: Request):
+    import base64
     try:
-        r = {"number": store.norm_number(request.path_params["number"]), "issued": True}
-        idx = int(request.path_params["idx"])
+        out = await backend("img", number=request.path_params["number"], idx=int(request.path_params["idx"]))
     except (ValueError, LookupError):
         return HTMLResponse("", status_code=404)
-    if not r.get("issued") or idx not in (0, 1):
-        return HTMLResponse("", status_code=404)
-    p = store.shot_path(r["number"], idx)
-    if not os.path.exists(p):
-        return HTMLResponse("", status_code=404)
-    return FileResponse(p, media_type="image/jpeg", headers=NOSTORE)
+    return Response(base64.b64decode(out["b64"]), media_type="image/jpeg", headers=NOSTORE)
 
 
 @mcp.custom_route("/j/health", methods=["GET"])
@@ -564,22 +636,35 @@ async def health(request: Request):
     return JSONResponse({"ok": True})
 
 
+SEED_DIR = os.environ.get("SEED_DIR", "")
+
+
 async def _keeper():
-    """촬영 화면 쪽에 남아 있는 심사용 예시 기록을 기록 서버에 주기적으로 되살린다(기록 서버가 새로 떠도 예시가 남게)."""
+    """심사용 예시 3건만 사본을 두고, 기록 서버가 새로 떠서 비면 사진까지 되살린다. 거래 기록은 여기 두지 않는다"""
     import asyncio
-    rec_dir = os.path.join(store.STATE, "records")
+    import base64
     while True:
         try:
-            for fn in sorted(os.listdir(rec_dir)) if os.path.isdir(rec_dir) else []:
+            for fn in sorted(os.listdir(SEED_DIR)) if SEED_DIR and os.path.isdir(SEED_DIR) else []:
                 if not fn.endswith(".json"):
                     continue
-                with open(os.path.join(rec_dir, fn), encoding="utf-8") as f:
+                with open(os.path.join(SEED_DIR, fn), encoding="utf-8") as f:
                     rec = json.load(f)
-                if rec.get("pinned") or rec.get("keep"):
-                    await _front_remote("restore", record_json=json.dumps(rec, ensure_ascii=False))
+                if not (rec.get("pinned") or rec.get("keep")):
+                    continue
+                photos = []
+                for i in range(2):
+                    p = os.path.join(SEED_DIR, f"{fn[:-5]}_{i}.jpg")
+                    photos.append(base64.b64encode(open(p, "rb").read()).decode() if os.path.exists(p) else "")
+                await _front_remote([("restore", {"record_json": json.dumps(rec, ensure_ascii=False),
+                                                  "data_b64": json.dumps(photos)})])
         except Exception as e:  # 다음 차례에 다시 한다
             print("keeper:", type(e).__name__, str(e)[:120], flush=True)
         await asyncio.sleep(120)
+
+
+if MODE == "front":   # 촬영 화면은 도구를 내놓지 않는다(기록은 기록 서버에서만 만든다)
+    mcp._tool_manager._tools.clear()
 
 
 if MODE == "front":

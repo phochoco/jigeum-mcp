@@ -323,7 +323,7 @@ def save_shot_file(number: str, idx: int, small: bytes) -> None:
 
 
 def _add_shot_unlocked(admin: str, data: bytes, file_ms: int = 0) -> dict:
-    """한 서버에서 다 할 때: 사진을 살피고, 접수를 기록하고, 축소본을 저장한다"""
+    """기록 서버가 사진 원본을 받아 살피고, 접수를 기록하고, 축소본과 그 SHA-256을 저장한다"""
     r0 = find_admin(admin)
     st = status(r0)
     if st != "촬영 대기":
@@ -332,20 +332,22 @@ def _add_shot_unlocked(admin: str, data: bytes, file_ms: int = 0) -> dict:
     x = inspect_photo(data, file_ms)
     r = _register_shot_unlocked(admin, x["fp"], x["nbytes"], x["age"])
     save_shot_file(r["number"], len(r["shots"]) - 1, x["small"])
+    r["shots"][-1]["sha"] = hashlib.sha256(x["small"]).hexdigest()
+    _save(r)
     return r
 
 
 def view(r: dict) -> dict:
     """촬영 화면에 넘기는 기록. 관리키 해시와 코드 해시, 사진 지문은 뺀다"""
     v = {k: r[k] for k in r if k not in ("admin_hash", "codes", "bad_codes")}
-    v["shots"] = [{"received": s["received"], "file_age_min": s.get("file_age_min"), "bytes": s.get("bytes")}
-                  for s in r["shots"]]
+    v["shots"] = [{"received": s["received"], "file_age_min": s.get("file_age_min"), "bytes": s.get("bytes"),
+                   "sha": s.get("sha")} for s in r["shots"]]
     v["st"] = status(r)
     return v
 
 
-def _restore_unlocked(rec: dict) -> bool:
-    """심사용 예시 기록(pinned 또는 keep)만 되살린다. 이미 있으면 건드리지 않는다"""
+def _restore_unlocked(rec: dict, photos: list | None = None) -> bool:
+    """심사용 예시 기록(pinned 또는 keep)만 되살린다. 이미 있으면 건드리지 않는다. photos: 축소본 JPEG 바이트 두 개"""
     if not isinstance(rec, dict) or not (rec.get("pinned") or rec.get("keep")):
         raise ValueError("예시 기록만 되살릴 수 있습니다.")
     need = ("number", "admin_hash", "product", "platform", "seller", "shots", "created")
@@ -353,6 +355,10 @@ def _restore_unlocked(rec: dict) -> bool:
         raise ValueError("기록 형식이 맞지 않습니다.")
     if os.path.exists(_path(rec["number"])):
         return False
+    for i, b in enumerate((photos or [])[:2]):
+        if b:
+            save_shot_file(rec["number"], i, b)
+            rec["shots"][i]["sha"] = hashlib.sha256(b).hexdigest()
     _save(rec)
     with open(os.path.join(_dir("admin"), rec["admin_hash"][:32]), "w", encoding="utf-8") as f:
         f.write(rec["number"])
@@ -514,6 +520,15 @@ def pin(number: str, on: bool = True) -> dict:
     r["pinned"] = on
     _save(r)
     return r
+
+
+def load_shot(number: str, idx: int) -> bytes:
+    """기록 서버에 저장된 축소본. 유효·만료·취소된 기록의 두 장만 내준다"""
+    r = load(number)
+    if not r.get("issued") or int(idx) not in (0, 1):
+        raise LookupError("사진이 없습니다.")
+    with open(shot_path(r["number"], idx), "rb") as f:
+        return f.read()
 
 
 def shot_path(number: str, idx: int) -> str:
