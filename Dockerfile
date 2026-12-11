@@ -5,7 +5,9 @@ ENV PYTHONUNBUFFERED=1 \
     HOST=0.0.0.0 \
     JIGEUM_PORT=8000 \
     MCP_PATH=/mcp \
-    STATE_DIR=/data
+    STATE_DIR=/data \
+    JIGEUM_MODE=ledger \
+    PUBLIC_URL=https://mcp.filmdrim.com
 
 WORKDIR /app
 COPY requirements.txt .

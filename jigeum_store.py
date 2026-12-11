@@ -262,13 +262,9 @@ def _similar(fp: str, number: str) -> list:
     return sorted(best.values(), key=lambda h: h["거리"])[:3]
 
 
-def _add_shot_unlocked(admin: str, data: bytes, file_ms: int = 0) -> dict:
-    """링크 카메라로 찍은 사진 한 장을 받는다. 첫 장을 받으면 추가 촬영 조건을 무작위로 정해 돌려준다"""
-    r = find_admin(admin)
-    st = status(r)
-    if st != "촬영 대기":
-        raise ValueError({"촬영 시간 지남": "촬영 시간이 지났습니다. 새 촬영 링크를 받아 주세요."}.get(
-            st, "이미 촬영을 마친 기록입니다. 사진을 바꾸려면 새 기록을 만들어 주세요."))
+def inspect_photo(data: bytes, file_ms: int = 0) -> dict:
+    """사진 파일 자체를 살핀다(상태는 건드리지 않음). 문제가 있으면 ValueError.
+    축소본, 모양 지문, 원본 크기, 파일 시각 차이를 돌려준다. 촬영 화면 쪽에서 돈다."""
     if not data:
         raise ValueError("사진이 비어 있습니다.")
     if len(data) > MAX_BYTES:
@@ -280,8 +276,7 @@ def _add_shot_unlocked(admin: str, data: bytes, file_ms: int = 0) -> dict:
     prob = _facts_problem(data)
     if prob:
         raise ValueError(prob)
-    now = _now()
-    age = round((now * 1000 - file_ms) / 60000, 1) if file_ms > 0 else None
+    age = round((_now() * 1000 - file_ms) / 60000, 1) if file_ms > 0 else None
     # 브라우저가 알려 주는 파일 시각은 휴대폰 값이라 보조 신호로만 쓴다. 기준은 서버가 받은 시각이다
     if age is not None and not (-5 <= age <= 10):
         raise ValueError("방금 찍은 사진이 아닙니다. '지금 촬영'으로 카메라를 열어 찍어 주세요.")
@@ -291,12 +286,22 @@ def _add_shot_unlocked(admin: str, data: bytes, file_ms: int = 0) -> dict:
             fp = cmp.fingerprint(data)
         except Exception:
             fp = None
+    return {"small": small, "fp": fp, "nbytes": len(data), "age": age}
+
+
+def _register_shot_unlocked(admin: str, fp: str | None = None, nbytes: int = 0, age: float | None = None) -> dict:
+    """사진 한 장이 접수됐다고 기록한다. 접수 시각은 이 서버의 시계다.
+    첫 장이면 추가 촬영 조건을 무작위로 정하고, 둘째 장이면 기록번호를 유효로 바꾼다."""
+    r = find_admin(admin)
+    st = status(r)
+    if st != "촬영 대기":
+        raise ValueError({"촬영 시간 지남": "촬영 시간이 지났습니다. 새 촬영 링크를 받아 주세요."}.get(
+            st, "이미 촬영을 마친 기록입니다. 사진을 바꾸려면 새 기록을 만들어 주세요."))
+    now = _now()
     idx = len(r["shots"])
-    if idx == 1 and fp and r["shots"][0].get("fp") and cmp.distance(fp, r["shots"][0]["fp"]) <= 4:
+    if idx == 1 and fp and r["shots"][0].get("fp") and cmp is not None and cmp.distance(fp, r["shots"][0]["fp"]) <= 4:
         raise ValueError("첫 사진과 같은 사진입니다. 요청한 대로 다시 찍어 주세요.")
-    with open(os.path.join(_dir("shots"), f"{r['number'].replace('-', '')}_{idx}.jpg"), "wb") as f:
-        f.write(small)
-    r["shots"].append({"received": now, "file_age_min": age, "fp": fp, "bytes": len(data)})
+    r["shots"].append({"received": now, "file_age_min": age, "fp": fp, "bytes": int(nbytes or 0)})
     if fp:
         for h in _similar(fp, r["number"]):
             if h["기록번호"] not in [x["기록번호"] for x in r["similar"]]:
@@ -310,6 +315,48 @@ def _add_shot_unlocked(admin: str, data: bytes, file_ms: int = 0) -> dict:
         r["expires"] = now + (BUYER_MIN * 60 if r["buyer_phrase"] else OPEN_HOURS * 3600)
     _save(r)
     return r
+
+
+def save_shot_file(number: str, idx: int, small: bytes) -> None:
+    with open(shot_path(number, idx), "wb") as f:
+        f.write(small)
+
+
+def _add_shot_unlocked(admin: str, data: bytes, file_ms: int = 0) -> dict:
+    """한 서버에서 다 할 때: 사진을 살피고, 접수를 기록하고, 축소본을 저장한다"""
+    r0 = find_admin(admin)
+    st = status(r0)
+    if st != "촬영 대기":
+        raise ValueError({"촬영 시간 지남": "촬영 시간이 지났습니다. 새 촬영 링크를 받아 주세요."}.get(
+            st, "이미 촬영을 마친 기록입니다. 사진을 바꾸려면 새 기록을 만들어 주세요."))
+    x = inspect_photo(data, file_ms)
+    r = _register_shot_unlocked(admin, x["fp"], x["nbytes"], x["age"])
+    save_shot_file(r["number"], len(r["shots"]) - 1, x["small"])
+    return r
+
+
+def view(r: dict) -> dict:
+    """촬영 화면에 넘기는 기록. 관리키 해시와 코드 해시, 사진 지문은 뺀다"""
+    v = {k: r[k] for k in r if k not in ("admin_hash", "codes", "bad_codes")}
+    v["shots"] = [{"received": s["received"], "file_age_min": s.get("file_age_min"), "bytes": s.get("bytes")}
+                  for s in r["shots"]]
+    v["st"] = status(r)
+    return v
+
+
+def _restore_unlocked(rec: dict) -> bool:
+    """심사용 예시 기록(pinned 또는 keep)만 되살린다. 이미 있으면 건드리지 않는다"""
+    if not isinstance(rec, dict) or not (rec.get("pinned") or rec.get("keep")):
+        raise ValueError("예시 기록만 되살릴 수 있습니다.")
+    need = ("number", "admin_hash", "product", "platform", "seller", "shots", "created")
+    if any(k not in rec for k in need):
+        raise ValueError("기록 형식이 맞지 않습니다.")
+    if os.path.exists(_path(rec["number"])):
+        return False
+    _save(rec)
+    with open(os.path.join(_dir("admin"), rec["admin_hash"][:32]), "w", encoding="utf-8") as f:
+        f.write(rec["number"])
+    return True
 
 
 def _issue_code_unlocked(admin: str) -> tuple[dict, str]:
@@ -520,6 +567,8 @@ def _locked(fn):
 
 create = _locked(_create_unlocked)
 add_shot = _locked(_add_shot_unlocked)
+register_shot = _locked(_register_shot_unlocked)
+restore = _locked(_restore_unlocked)
 issue_code = _locked(_issue_code_unlocked)
 verify = _locked(_verify_unlocked)
 

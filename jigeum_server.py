@@ -28,7 +28,14 @@ import jigeum_store as store
 mcp = FastMCP("jigeum-capture-record", host=os.environ.get("HOST", "0.0.0.0"),
               port=int(os.environ.get("JIGEUM_PORT", "8000")),
               streamable_http_path=os.environ.get("MCP_PATH", "/mcp"))
-PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+# 서버 구성
+#  ledger: 기록 서버(카카오 빌더 안). 도구와 기록을 가진다. 사진 파일은 갖지 않는다
+#  front : 촬영 화면(mcp.filmdrim.com). 휴대폰에서 여는 페이지와 사진 축소본을 가진다. 기록은 기록 서버에 묻는다
+#  single: 한 서버에서 다 한다(시험용)
+MODE = os.environ.get("JIGEUM_MODE", "single")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://mcp.filmdrim.com" if MODE == "ledger" else "").rstrip("/")
+LEDGER_URL = os.environ.get("LEDGER_URL", "")
+LEDGER_KEY_FILE = os.environ.get("LEDGER_KEY_FILE", "/etc/bemyagent/platform_key")
 
 
 def _base(ctx=None) -> str:
@@ -113,6 +120,67 @@ def revoke_record(admin_key: str) -> dict:
         return {"결과": "취소하지 못함", "이유": str(e)}
     return {"결과": "취소했습니다", "기록번호": r["number"], "취소시각": store._iso(r["revoked"]),
             "안내": "이제 이 번호를 조회하면 '판매자가 취소함'으로 나옵니다."}
+
+
+def _front_local(op: str, admin: str = "", number: str = "", fp: str = "", nbytes: int = 0,
+                 age: float | None = None, record_json: str = "") -> dict:
+    try:
+        if op == "state":
+            return {"ok": True, "r": store.view(store.find_admin(admin))}
+        if op == "shot":
+            return {"ok": True, "r": store.view(store.register_shot(admin, fp or None, nbytes, age))}
+        if op == "code":
+            _, code = store.issue_code(admin)
+            return {"ok": True, "code": code, "seconds": store.CODE_SEC}
+        if op == "revoke":
+            return {"ok": True, "r": store.view(store.revoke(admin))}
+        if op == "public":
+            return {"ok": True, "r": store.view(store.load(number))}
+        if op == "restore":
+            return {"ok": True, "restored": store.restore(json.loads(record_json))}
+        return {"ok": False, "kind": "value", "error": "모르는 요청입니다."}
+    except LookupError as e:
+        return {"ok": False, "kind": "lookup", "error": str(e)}
+    except ValueError as e:
+        return {"ok": False, "kind": "value", "error": str(e)}
+
+
+if MODE != "front":
+    @mcp.tool()
+    def front_op(op: str, admin: str = "", number: str = "", fp: str = "", nbytes: int = 0,
+                 age: float | None = None, record_json: str = "") -> dict:
+        """[내부용. 에이전트는 쓰지 않습니다] 판매자가 휴대폰으로 여는 촬영 화면(웹 페이지)이 기록 서버와 주고받는 통로입니다.
+        op: state(관리키로 기록 보기), shot(사진 한 장 접수 기록. 사진 지문과 크기만 받음), code(일회용 확인 코드 발급),
+        revoke(기록 취소), public(기록번호로 공개 정보 보기), restore(심사용 예시 기록 되살리기).
+        사진 파일은 이 도구로 오지 않습니다. 접수 시각은 이 서버의 시계로 찍습니다."""
+        return _front_local(op, admin, number, fp, nbytes, age, record_json)
+
+
+async def _front_remote(op: str, **kw) -> dict:
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    with open(LEDGER_KEY_FILE, encoding="utf-8") as f:
+        key = f.read().strip()
+    async with streamablehttp_client(LEDGER_URL, headers={"x-api-key": key}) as (rd, wr, _):
+        async with ClientSession(rd, wr) as s:
+            await s.initialize()
+            res = await s.call_tool("front_op", {"op": op, **{k: v for k, v in kw.items() if v not in (None, "")}})
+    if res.isError:
+        raise RuntimeError("기록 서버가 요청을 처리하지 못했습니다.")
+    return json.loads(res.content[0].text)
+
+
+async def backend(op: str, **kw) -> dict:
+    """페이지가 기록을 읽고 쓰는 통로. front면 기록 서버에 묻고, 아니면 이 서버의 저장소를 쓴다.
+    없는 기록은 LookupError, 거절은 ValueError로 올린다."""
+    out = await _front_remote(op, **kw) if MODE == "front" else _front_local(op, **kw)
+    if not out.get("ok"):
+        raise (LookupError if out.get("kind") == "lookup" else ValueError)(out.get("error") or "처리하지 못했습니다.")
+    return out
+
+
+def _st(r) -> str:
+    return r.get("st") or store.status(r)
 
 
 # ---------------- 페이지 ----------------
@@ -295,7 +363,7 @@ STATE_JS = """<script>setInterval(async()=>{try{const j=await(await fetch(locati
 
 
 def _admin_html(r, admin, pc=False):
-    st = store.status(r)
+    st = _st(r)
     n = r["number"]
     top = _top("판매자 화면. 이 주소는 혼자만 보관하세요")
     if st == "촬영 대기":
@@ -358,12 +426,12 @@ def _admin_html(r, admin, pc=False):
 @mcp.custom_route("/j/a/{admin}", methods=["GET"])
 async def admin_page(request: Request):
     try:
-        r = store.find_admin(request.path_params["admin"])
+        r = (await backend("state", admin=request.path_params["admin"]))["r"]
     except LookupError:
         return _page("지금찍음", _top("판매자 화면") + _hd("촬영 접수", "없는 주소") + "<p>없거나 만료된 주소입니다.</p>" + END, 404)
-    pc = store.status(r) == "촬영 대기" and not MOBILE.search(request.headers.get("user-agent", ""))
+    pc = _st(r) == "촬영 대기" and not MOBILE.search(request.headers.get("user-agent", ""))
     body = _admin_html(r, request.path_params["admin"], pc)
-    st = store.status(r)
+    st = _st(r)
     exp = (r.get("extra_until") or r.get("session_until")) if st == "촬영 대기" else (r.get("expires") if st == "유효" and not r.get("pinned") else None)
     return _page("지금찍음 판매자 화면", body, exp=exp)
 
@@ -371,7 +439,7 @@ async def admin_page(request: Request):
 @mcp.custom_route("/j/a/{admin}/shot", methods=["POST"])
 async def admin_shot(request: Request):
     try:
-        r0 = store.find_admin(request.path_params["admin"])
+        r0 = (await backend("state", admin=request.path_params["admin"]))["r"]
     except LookupError:
         return JSONResponse({"ok": False, "error": "없거나 만료된 주소입니다."}, status_code=404)
     if not MOBILE.search(request.headers.get("user-agent", "")):
@@ -384,7 +452,12 @@ async def admin_shot(request: Request):
             file_ms = int(request.headers.get("x-file-time") or 0)
         except ValueError:
             file_ms = 0
-        store.add_shot(request.path_params["admin"], data, file_ms)
+        x = store.inspect_photo(data, file_ms)                      # 사진 파일 살피기는 이 서버에서
+        r1 = (await backend("shot", admin=request.path_params["admin"], fp=x["fp"] or "",
+                            nbytes=x["nbytes"], age=x["age"]))["r"]   # 접수 기록과 시각은 기록 서버에서
+        store.save_shot_file(r1["number"], len(r1["shots"]) - 1, x["small"])
+    except LookupError:
+        return JSONResponse({"ok": False, "error": "없거나 만료된 주소입니다."}, status_code=404)
     except ValueError as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
     except Exception:
@@ -395,7 +468,7 @@ async def admin_shot(request: Request):
 @mcp.custom_route("/j/a/{admin}/code", methods=["POST"])
 async def admin_code(request: Request):
     try:
-        _, code = store.issue_code(request.path_params["admin"])
+        code = (await backend("code", admin=request.path_params["admin"]))["code"]
     except LookupError:
         return JSONResponse({"ok": False, "error": "없거나 만료된 주소입니다."}, status_code=404)
     except ValueError as e:
@@ -406,7 +479,7 @@ async def admin_code(request: Request):
 @mcp.custom_route("/j/a/{admin}/revoke", methods=["POST"])
 async def admin_revoke(request: Request):
     try:
-        store.revoke(request.path_params["admin"])
+        await backend("revoke", admin=request.path_params["admin"])
     except LookupError:
         return JSONResponse({"ok": False, "error": "없거나 만료된 주소입니다."}, status_code=404)
     except ValueError as e:
@@ -417,11 +490,11 @@ async def admin_revoke(request: Request):
 @mcp.custom_route("/j/r/{number}", methods=["GET"])
 async def record_page(request: Request):
     try:
-        r = store.load(request.path_params["number"])
+        r = (await backend("public", number=request.path_params["number"]))["r"]
     except (ValueError, LookupError):
         return _page("지금찍음", _top("촬영 기록 조회") + _hd("촬영 기록", "등록된 기록 없음")
                      + "<p>이 번호로 등록된 촬영 기록이 없습니다. 번호를 다시 확인해 주세요.</p>" + END, 404)
-    st = store.status(r)
+    st = _st(r)
     n = r["number"]
     if r.get("pinned"):
         meta = "심사용 예시 기록(만료 없음)"
@@ -466,15 +539,15 @@ async def record_page(request: Request):
 @mcp.custom_route("/j/r/{number}/state", methods=["GET"])
 async def record_state(request: Request):
     try:
-        r = store.load(request.path_params["number"])
+        r = (await backend("public", number=request.path_params["number"]))["r"]
     except (ValueError, LookupError):
         return JSONResponse({"st": "등록된 기록 없음"}, status_code=404, headers=NOSTORE)
-    return JSONResponse({"st": store.status(r)}, headers=NOSTORE)
+    return JSONResponse({"st": _st(r)}, headers=NOSTORE)
 
 @mcp.custom_route("/j/r/{number}/img/{idx}", methods=["GET"])
 async def record_img(request: Request):
     try:
-        r = store.load(request.path_params["number"])
+        r = {"number": store.norm_number(request.path_params["number"]), "issued": True}
         idx = int(request.path_params["idx"])
     except (ValueError, LookupError):
         return HTMLResponse("", status_code=404)
@@ -491,5 +564,46 @@ async def health(request: Request):
     return JSONResponse({"ok": True})
 
 
+async def _keeper():
+    """촬영 화면 쪽에 남아 있는 심사용 예시 기록을 기록 서버에 주기적으로 되살린다(기록 서버가 새로 떠도 예시가 남게)."""
+    import asyncio
+    rec_dir = os.path.join(store.STATE, "records")
+    while True:
+        try:
+            for fn in sorted(os.listdir(rec_dir)) if os.path.isdir(rec_dir) else []:
+                if not fn.endswith(".json"):
+                    continue
+                with open(os.path.join(rec_dir, fn), encoding="utf-8") as f:
+                    rec = json.load(f)
+                if rec.get("pinned") or rec.get("keep"):
+                    await _front_remote("restore", record_json=json.dumps(rec, ensure_ascii=False))
+        except Exception as e:  # 다음 차례에 다시 한다
+            print("keeper:", type(e).__name__, str(e)[:120], flush=True)
+        await asyncio.sleep(120)
+
+
+if MODE == "front":
+    import contextlib
+
+    _app = mcp.streamable_http_app()
+    _inner = _app.router.lifespan_context
+
+    @contextlib.asynccontextmanager
+    async def _life(app):
+        import asyncio
+        async with _inner(app):
+            task = asyncio.create_task(_keeper())
+            try:
+                yield
+            finally:
+                task.cancel()
+
+    _app.router.lifespan_context = _life
+
+
 if __name__ == "__main__":
+    if MODE == "front":
+        import uvicorn
+        uvicorn.run(_app, host=mcp.settings.host, port=mcp.settings.port, log_level="info")
+        raise SystemExit
     mcp.run(transport=os.environ.get("MCP_TRANSPORT", "streamable-http"))
