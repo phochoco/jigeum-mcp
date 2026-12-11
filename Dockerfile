@@ -12,7 +12,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY jigeum_server.py jigeum_store.py photo_check.py photo_compare.py ./
+COPY jigeum_server.py jigeum_store.py photo_check.py photo_compare.py listing_check.py ./
 
 RUN mkdir -p /data && chown -R 10001:0 /data /app && chmod -R g+rwX /data
 USER 10001

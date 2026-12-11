@@ -65,7 +65,9 @@ def create_capture(product: str, platform: str, seller_name: str, listing_url: s
     판매자가 링크를 휴대폰에서 열어 카메라로 지금 두 장(기본 1장, 서버가 무작위로 요청하는 추가 1장)을 찍으면
     기록번호가 유효해집니다. 판매 정보는 이 호출에서 고정되고 촬영 뒤에는 바꿀 수 없습니다.
     product: 상품명(예: '아이폰 15 128GB 블랙'). platform: 파는 곳(예: '당근', '번개장터', '중고나라').
-    seller_name: 그 플랫폼에서 쓰는 판매자 닉네임. listing_url: 매물 글 주소(있으면).
+    seller_name: 그 플랫폼에서 쓰는 판매자 닉네임. listing_url: 매물 글 주소(당근 또는 번개장터). 꼭 받아서 넣으세요.
+    매물 주소가 고정되고 판매자가 매물 글 본문에 기록번호를 적으면, 구매자가 조회할 때 서버가 매물 글을 직접 읽어
+    이 기록과 매물 계정이 이어져 있는지 확인합니다.
     buyer_phrase: 구매자가 넣어 달라고 한 문구(예: 구매자 닉네임). 넣으면 그 구매자만을 위한 30분짜리 기록이 되고,
     안 넣으면 누구에게나 보여 줄 수 있는 24시간짜리 기록이 됩니다.
     payout_account_hint: 돈을 받을 계좌의 은행 이름과 계좌 끝 4자리(예: '국민 1234'). 선택이지만 권합니다.
@@ -87,14 +89,15 @@ def create_capture(product: str, platform: str, seller_name: str, listing_url: s
             "고정된_판매정보": {"상품": r["product"], "플랫폼": r["platform"], "판매자_닉네임": r["seller"],
                            "매물주소": r["listing_url"] or "없음", "구매자_지정문구": r["buyer_phrase"] or "없음",
                            "입금계좌_힌트": r.get("payout") or "등록 안 함(권장: 은행 이름과 계좌 끝 4자리)"},
-            "구매자에게_알릴_것": f"매물 글이나 채팅에 '지금찍음 기록번호 {r['number']}'를 적어 두면 구매자가 지금찍음 에이전트에서 조회합니다.",
+            "구매자에게_알릴_것": f"매물 글 본문에 '지금찍음 기록번호 {r['number']}'를 적어 두세요. 구매자가 조회하면 서버가 매물 글을 직접 읽어 "
+                                f"이 기록과 매물이 이어져 있는지 확인합니다.",
             "이_기록의_범위": store.NOTICE}
 
 
 @mcp.tool()
 def verify_record(record_number: str, code: str | None = None, platform: str | None = None,
                   seller_name: str | None = None, product: str | None = None,
-                  payout_account: str | None = None, ctx: Context = None) -> dict:
+                  payout_account: str | None = None, listing_url: str | None = None, ctx: Context = None) -> dict:
     """[구매자용] 기록번호(XXXX-XXXX)로 촬영 기록을 조회합니다. 한 번 호출로 기록 상태(유효 / 기간 만료 /
     판매자가 취소함 / 촬영 대기 / 등록된 기록 없음), 촬영 전에 고정된 판매 정보, 서버가 사진을 받은 시각,
     서버가 요청한 추가 촬영 내용, 이 서비스에 먼저 등록된 비슷한 사진 여부, 사진을 볼 주소를 돌려줍니다.
@@ -104,8 +107,34 @@ def verify_record(record_number: str, code: str | None = None, platform: str | N
     한 번만 쓸 수 있습니다. 일치하면 지금 대화 중인 상대가 그 기록의 관리 화면을 쓰고 있다는 뜻입니다.
     payout_account: 구매자가 판매자에게 안내받은 입금 계좌(끝 4자리만 넣어도 됨). 기록에 고정된 계좌 끝자리와 다르면
     '다른_점'에 나옵니다. 끝 4자리만 비교하고 저장하지 않습니다.
+    listing_url: 구매자가 지금 보고 있는 매물 주소(당근 또는 번개장터). 있으면 넣으세요. 서버가 매물 글을 직접 열어
+    기록번호가 적혀 있는지, 기록에 고정된 매물과 같은 매물인지 확인합니다('매물_확인').
     이 도구는 사기 여부, 물건의 진위, AI 생성 여부를 판정하지 않습니다."""
-    return store.verify(record_number, code, platform, seller_name, product, _base(ctx), payout_account)
+    out = store.verify(record_number, code, platform, seller_name, product, _base(ctx), payout_account)
+    if out.get("기록상태") == "유효":
+        try:
+            out["매물_확인"] = _listing_result(out, listing_url)
+        except Exception:
+            out["매물_확인"] = {"결과": "확인 못 함", "이유": "매물 확인 중 오류가 났습니다."}
+    return out
+
+
+def _listing_result(out: dict, buyer_url: str | None) -> dict:
+    import listing_check
+    rec_url = (out.get("등록된_판매정보") or {}).get("매물주소")
+    rec_url = None if not rec_url or rec_url == "등록 안 함" else rec_url
+    rk, bk = listing_check.listing_key(rec_url), listing_check.listing_key(buyer_url)
+    if rec_url and buyer_url and rk and bk and rk != bk:
+        return {"결과": "다른 매물",
+                "뜻": "이 기록은 다른 매물 주소로 만들어졌습니다. 남의 기록번호를 자기 매물에 베껴 적은 경우일 수 있습니다. 송금하지 말고 판매자에게 이 매물로 새 기록을 요청하세요.",
+                "기록의_매물주소": rec_url, "지금_보는_매물주소": buyer_url}
+    target = rec_url or buyer_url
+    if not target:
+        return {"결과": "확인 안 함", "뜻": "매물 주소가 없어 확인하지 않았습니다. 매물 주소를 알려 주시면 매물 글에 기록번호가 적혀 있는지 서버가 직접 확인합니다."}
+    res = listing_check.check(target, out["기록번호"])
+    if not rec_url and res.get("결과") == "매물 글에 기록번호 있음":
+        res["주의"] = "기록을 만들 때 매물 주소를 고정하지 않아, 판매자가 남의 번호를 베껴 적었는지는 가릴 수 없습니다. 일회용 확인 코드를 함께 받으세요."
+    return res
 
 
 PHOTO_SIDE = int(os.environ.get("JIGEUM_PHOTO_SIDE", "256"))   # AI에게 보여 줄 때 한 장의 긴 변
